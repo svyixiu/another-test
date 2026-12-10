@@ -17,101 +17,105 @@ export default async function handler(req, res) {
     const headers = {
       'Cookie': cleanCookie,
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      'Referer': 'https://www.roblox.com/',
-      'Origin': 'https://www.roblox.com'
+      'Accept': 'application/json',
+      'Referer': 'https://www.roblox.com/'
     };
 
-    // ---------- 1. Resolve username → userId ----------
+    // 1. Resolve username → userId
     let userId = target;
+    let username = target;
 
     if (!/^\d+$/.test(target)) {
       const userRes = await fetch('https://users.roblox.com/v1/usernames/users', {
         method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          usernames: [target],
-          excludeBannedUsers: false
-        })
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [target], excludeBannedUsers: false })
       });
 
       const userData = await userRes.json();
-
       if (!userData?.data?.[0]?.id) {
         return res.status(404).json({ error: 'User not found' });
       }
 
       userId = userData.data[0].id;
-    }
-
-    // ---------- 2. Fetch the profile page ----------
-    const profileRes = await fetch(`https://www.roblox.com/users/${userId}/profile`, {
-      headers,
-      redirect: 'follow'
-    });
-
-    if (!profileRes.ok) {
-      return res.status(profileRes.status).json({
-        error: `Failed to load profile (HTTP ${profileRes.status})`
-      });
-    }
-
-    const html = await profileRes.text();
-
-    // ---------- 3. Strong detection signals ----------
-
-    // These elements almost always exist on a normal full profile
-    const hasFriendsSection = html.includes('data-testid="friends"') || 
-                              html.includes('Friends') && html.includes('avatar-card');
-
-    const hasInventorySection = html.includes('data-testid="inventory"') ||
-                                (html.includes('Inventory') && html.includes('item-card'));
-
-    const hasCreationsSection = html.includes('Creations') || html.includes('Experiences');
-
-    const hasCollections = html.includes('Collections') || html.includes('Favorites');
-
-    // Restricted profiles usually only show bio + groups + join date
-    const limitedContentOnly = 
-      !hasFriendsSection &&
-      !hasInventorySection &&
-      !hasCreationsSection;
-
-    // Extra strong signal: many restricted profiles contain this kind of text or structure
-    const looksRestricted = limitedContentOnly ||
-      html.includes('This user\'s inventory is private') ||
-      html.includes('This profile is private') ||
-      (html.match(/group/gi) || []).length <= 2 && !hasFriendsSection;
-
-    let isRestricted = false;
-    let confidence = 'Low';
-    let reason = '';
-
-    if (limitedContentOnly) {
-      isRestricted = true;
-      confidence = 'High';
-      reason = 'Profile is missing Friends, Inventory, and Creations sections. This is the typical pattern when the target has blocked you (or has very strict privacy).';
-    } else if (!hasFriendsSection && !hasInventorySection) {
-      isRestricted = true;
-      confidence = 'Medium';
-      reason = 'Friends and Inventory sections are not visible. Possible block or privacy restriction.';
+      username = userData.data[0].name;
     } else {
+      // Get username from ID
+      const infoRes = await fetch(`https://users.roblox.com/v1/users/${userId}`, { headers });
+      const info = await infoRes.json();
+      username = info.name || userId;
+    }
+
+    // 2. Run several checks in parallel
+    const [friendsStatusRes, friendsCountRes, inventoryRes, groupsRes] = await Promise.all([
+      fetch(`https://friends.roblox.com/v1/users/2551603172/friends/statuses?userIds=${userId}`, { headers }),
+      fetch(`https://friends.roblox.com/v1/users/${userId}/friends/count`, { headers }),
+      fetch(`https://inventory.roblox.com/v1/users/${userId}/assets/collectibles?limit=10&sortOrder=Asc`, { headers }),
+      fetch(`https://groups.roblox.com/v1/users/${userId}/groups/roles`, { headers })
+    ]);
+
+    const friendsStatus = await friendsStatusRes.json().catch(() => null);
+    const friendsCount = await friendsCountRes.json().catch(() => null);
+    const inventory = await inventoryRes.json().catch(() => null);
+    const groups = await groupsRes.json().catch(() => null);
+
+    // 3. Score visibility
+    let visibleScore = 0;
+    const details = [];
+
+    // Friendship status
+    const status = friendsStatus?.data?.[0]?.status || 'Unknown';
+    details.push(`Friendship status: ${status}`);
+
+    // Friends count
+    if (friendsCountRes.ok && typeof friendsCount?.count === 'number') {
+      visibleScore += 1;
+      details.push(`Friends count: visible (${friendsCount.count})`);
+    } else {
+      details.push(`Friends count: restricted/failed`);
+    }
+
+    // Inventory
+    if (inventoryRes.ok && Array.isArray(inventory?.data)) {
+      visibleScore += 1;
+      details.push(`Inventory/collectibles: visible (${inventory.data.length} items shown)`);
+    } else {
+      details.push(`Inventory/collectibles: restricted/failed`);
+    }
+
+    // Groups
+    if (groupsRes.ok && Array.isArray(groups?.data)) {
+      visibleScore += 1;
+      details.push(`Groups: visible (${groups.data.length} groups)`);
+    } else {
+      details.push(`Groups: restricted/failed`);
+    }
+
+    // Final decision
+    let isRestricted = false;
+    let confidence = 'High';
+    let statusText = '';
+
+    if (visibleScore >= 2) {
       isRestricted = false;
+      statusText = 'Not Blocked';
       confidence = 'High';
-      reason = 'Profile shows normal full content (Friends / Inventory / Creations visible). Most likely not blocked.';
+    } else if (visibleScore === 1) {
+      isRestricted = true;
+      statusText = 'Possibly Restricted';
+      confidence = 'Medium';
+    } else {
+      isRestricted = true;
+      statusText = 'Likely Blocked / Heavily Restricted';
+      confidence = 'High';
     }
 
     return res.status(200).json({
-      status: isRestricted 
-        ? `Likely Blocked / Restricted (${confidence} confidence)` 
-        : `Not Blocked (${confidence} confidence)`,
+      status: `${statusText} (${confidence} confidence)`,
       isRestricted,
       userId,
-      details: reason + `\n\nUser ID: ${userId}`
+      username,
+      details: details.join('\n') + `\n\nVisible score: ${visibleScore}/3`
     });
 
   } catch (err) {
